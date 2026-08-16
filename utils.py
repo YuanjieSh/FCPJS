@@ -18,6 +18,7 @@ import math
 import matplotlib.pyplot as plt
 import seaborn as sns
 from tqdm import tqdm
+import copy
 
 from random import sample
 import random
@@ -40,6 +41,7 @@ from sklearn.model_selection import train_test_split
 from conformal_utils2 import *
 
 from dataset.rxrx1 import RxRx1TorchDataset
+from collections.abc import Mapping
 
 def stripPrefix(stateDict):
     returnDict = {}
@@ -47,6 +49,21 @@ def stripPrefix(stateDict):
         newKey = key[6:]
         returnDict[newKey] = stateDict[key]
     return returnDict
+
+# def stripPrefix(stateDict):
+#     returnDict = {}
+
+#     for key, value in stateDict.items():
+#         if key.startswith('module.'):
+#             newKey = key[len('module.'):]
+#         elif key.startswith('model.'):
+#             newKey = key[len('model.'):]
+#         else:
+#             newKey = key
+
+#         returnDict[newKey] = value
+
+#     return returnDict
 
 def myLoad(module, path, device=None):
     if device is not None:
@@ -58,6 +75,20 @@ def myLoad(module, path, device=None):
     module.load_state_dict(state)
 
     return 
+
+# def myLoad(module, path, device=None):
+#     if device is not None:
+#         state = torch.load(path, map_location=device)
+#     else:
+#         state = torch.load(path)
+
+#     if 'algorithm' in state:
+#         state = state['algorithm']
+
+#     state = stripPrefix(state)
+#     module.load_state_dict(state)
+
+#     return
 
 def initializeTransform(dataset_name: str):
     
@@ -75,7 +106,7 @@ def initializeTransform(dataset_name: str):
             t_standardize,
         ])
     
-    elif dataset_name == 'fmow' or dataset_name == 'iwildcam':
+    elif dataset_name == 'fmow' or dataset_name == 'iwild':
         # ImageNet-style normalization (RGB natural images)
         imagenet_mean = [0.485, 0.456, 0.406]
         imagenet_std = [0.229, 0.224, 0.225]
@@ -107,18 +138,65 @@ def load_model(dataset, device):
         model.d_out = dimFeatures
         model.fc = lastLayer
 
-        Model = model.to(device)
-        myLoad(Model,
-            'data/rxrx1_seed_0_epoch_best_model.pth',
-            device=device)
-        featurizer = Model
+    elif dataset == 'fmow':
+        dimOut = 62
+        constructor = models.densenet121
+
+        # 和 FMoW.py 保持一致：使用 pretrained=True
+        model = constructor(pretrained=True)
+
+        dimFeatures = model.classifier.in_features
+        lastLayer = nn.Linear(dimFeatures, dimOut)
+
+        # FMoW 的最后一层叫 classifier，不是 fc
+        model.classifier = lastLayer
+
+        # 注意：FMoW.py 里写的是 model.d_out = dimOut，
+        # 但如果后面需要 feature dimension，更合理的是 dimFeatures。
+        model.d_out = dimFeatures
+
+        checkpoint_path = 'data/fmow_seed_0_epoch_best_model.pth'
+        classifier_name = 'classifier'
+
+    elif dataset == 'iwild':
+        dimOut = 182
+        constructor = torchvision.models.resnet50
+        model = constructor()
+
+        dimFeatures = model.fc.in_features
+        lastLayer = nn.Linear(dimFeatures, dimOut)
+        model.d_out = dimFeatures
+        model.fc = lastLayer
+
+        checkpoint_path = 'data/best_model.pth'
+        head_name = 'fc'
+    
+    Model = model.to(device)
+
+    # Debug check: before loading, head must still be Linear
+    # if head_name == 'fc':
+    #     print("Before myLoad, Model.fc =", Model.fc)
+    # else:
+    #     print("Before myLoad, Model.classifier =", Model.classifier)
+ 
+    # IMPORTANT: load checkpoint BEFORE replacing head by Identity
+    myLoad(Model, checkpoint_path, device=device)
+
+    # Now split into featurizer and classifier
+    featurizer = Model
+
+    if head_name == 'fc':
         classifier = Model.fc
         featurizer.fc = nn.Identity()
 
-        Model = nn.Sequential(*(featurizer,classifier))
-    
+    elif head_name == 'classifier':
+        classifier = Model.classifier
+        featurizer.classifier = nn.Identity()
+
     else:
-    	raise Exception('Undefined dataset')
+        raise Exception(f'Unknown classifier layer name: {classifier_name}')
+
+    Model = nn.Sequential(featurizer, classifier)
 
     Model.eval()
     featurizer.eval()
@@ -163,10 +241,14 @@ def load_feature(dataset, indices, featurizer, device, tokenizer=None):
     Supports rxrx1, fmow, iwildcam, and amazon.
     """
     dataset = dataset.lower()
-    if dataset in ['rxrx1', 'fmow', 'iwildcam']:
+    if dataset in ['rxrx1', 'fmow', 'iwild']:
+
         # Image datasets
         myTransform = initializeTransform(dataset)
-        Data = get_dataset(dataset=dataset, download=False)
+        if dataset == 'iwild':
+            Data = get_dataset(dataset='iwildcam', download=False)
+        else:
+            Data = get_dataset(dataset=dataset, download=False)
         TestImages = Data.get_subset("test", transform=myTransform)
 
         # Infer feature dimension dynamically
@@ -326,7 +408,7 @@ def partition_non_iid_2(dataset, metadata, args):
     elif dataset == 'fmow': 
         client_indices = partition_fmow_disjoint_labels(metadata, args.num_clients, args.rho)
     elif dataset == 'amazon':
-        client_indices = partition_amazon_joint_dirichlet(metadata, args.num_clients, args.rho)
+        client_indices = partition_amazon_disjoint_labels(metadata, args.num_clients, args.rho)
     else:
         raise Exception('Undefined dataset')
 
@@ -416,19 +498,82 @@ def partition_rxrx1_by_experiment(metadata, num_clients, seed=42):
 
 #     return client_indices
 
-def partition_rxrx1_disjoint_labels(metadata, num_clients, rho=0.3, seed=42, min_samples_per_class=10):
-    """
-    Construct a strong joint shift:
-    - Client experiments are disjoint (P(X) shift)
-    - Client labels are disjoint (P(Y) shift)
-    - Within allowed labels, use Dirichlet distribution to control imbalance
+# def partition_rxrx1_disjoint_labels(metadata, num_clients, rho=0.3, seed=42, min_samples_per_class=10):
+#     """
+#     Construct a strong joint shift:
+#     - Client experiments are disjoint (P(X) shift)
+#     - Client labels are disjoint (P(Y) shift)
+#     - Within allowed labels, use Dirichlet distribution to control imbalance
 
-    Args:
-        metadata: DataFrame with 'experiment' and 'label'
-        num_clients: number of clients
-        rho: Dirichlet parameter for label imbalance
-        seed: for reproducibility
-        min_samples_per_class: min class samples per client to include
+#     Args:
+#         metadata: DataFrame with 'experiment' and 'label'
+#         num_clients: number of clients
+#         rho: Dirichlet parameter for label imbalance
+#         seed: for reproducibility
+#         min_samples_per_class: min class samples per client to include
+
+#     Returns:
+#         dict[cid] -> list of sample indices
+#     """
+#     np.random.seed(seed)
+
+#     experiment_col = 'experiment'
+#     label_col = 'label'
+
+#     # Group by (experiment, label)
+#     group_dict = defaultdict(list)
+#     for i, (exp, y) in enumerate(zip(metadata[experiment_col], metadata[label_col])):
+#         group_dict[(exp, y)].append(i)
+
+#     # Assign experiments to clients
+#     experiment_to_indices = defaultdict(list)
+#     for (exp, y), idxs in group_dict.items():
+#         experiment_to_indices[exp].extend(idxs)
+
+#     experiments = list(experiment_to_indices.keys())
+#     np.random.shuffle(experiments)
+#     client_to_experiments = defaultdict(list)
+#     for i, exp in enumerate(experiments):
+#         cid = i % num_clients
+#         client_to_experiments[cid].append(exp)
+
+#     # Assign disjoint label subsets to clients
+#     all_labels = sorted(set(metadata[label_col]))
+#     num_classes = len(all_labels)
+#     labels_per_client = np.array_split(all_labels, num_clients)  # disjoint assignment
+
+#     client_indices = defaultdict(list)
+
+#     for cid in range(num_clients):
+#         allowed_labels = set(labels_per_client[cid])
+#         class_prop = np.random.dirichlet(alpha=np.ones(len(allowed_labels)) * rho)
+#         label_list = sorted(allowed_labels)
+
+#         for exp in client_to_experiments[cid]:
+#             for j, y in enumerate(label_list):
+#                 key = (exp, y)
+#                 if key not in group_dict:
+#                     continue
+#                 indices = group_dict[key]
+#                 np.random.shuffle(indices)
+#                 prop = class_prop[j]
+#                 count = max(int(round(prop * len(indices))), min_samples_per_class)
+#                 client_indices[cid].extend(indices[:count])
+
+#     # Optional: filter too-small clients
+#     client_indices = {cid: idxs for cid, idxs in client_indices.items() if len(idxs) >= 4}
+
+#     return client_indices
+
+def partition_rxrx1_disjoint_labels(
+    metadata, num_clients, rho=0.3, seed=42, min_samples_per_class=10
+):
+    """
+    强 joint shift 构造（带实验复用回退）:
+      - 优先：实验互斥 + 标签互斥
+      - 若 num_clients > #experiments：允许实验复用（同一 experiment 可分配给多个 client）
+      - 在允许的标签内用 Dirichlet 控制不均衡
+      - 分配索引时为每个 (exp, y) 维护“剩余池”，避免样本重复分配
 
     Returns:
         dict[cid] -> list of sample indices
@@ -438,47 +583,96 @@ def partition_rxrx1_disjoint_labels(metadata, num_clients, rho=0.3, seed=42, min
     experiment_col = 'experiment'
     label_col = 'label'
 
-    # Group by (experiment, label)
+    # 1) 先把 (exp, y) -> indices 建好，并为每个 key 建一个“剩余池”
     group_dict = defaultdict(list)
     for i, (exp, y) in enumerate(zip(metadata[experiment_col], metadata[label_col])):
         group_dict[(exp, y)].append(i)
 
-    # Assign experiments to clients
+    # 为每个 (exp, y) 随机打乱，准备一个“剩余池”
+    remaining = {}
+    for key, idxs in group_dict.items():
+        idxs = idxs.copy()
+        np.random.shuffle(idxs)
+        remaining[key] = idxs  # 之后分配时从这里 pop
+
+    # 2) 构建 experiment -> 全部索引（仅用于统计/分片；真正分配在 (exp,y) 层面）
     experiment_to_indices = defaultdict(list)
     for (exp, y), idxs in group_dict.items():
         experiment_to_indices[exp].extend(idxs)
 
     experiments = list(experiment_to_indices.keys())
     np.random.shuffle(experiments)
-    client_to_experiments = defaultdict(list)
-    for i, exp in enumerate(experiments):
-        cid = i % num_clients
-        client_to_experiments[cid].append(exp)
 
-    # Assign disjoint label subsets to clients
+    # 3) 分配实验到客户端：
+    #    - 常规：experiments 轮转分配到 num_clients（无复用）
+    #    - 复用：当 num_clients > len(experiments) 时，让每个 client 至少拿到一个，
+    #            通过循环 experiments 进行分配（允许同一 experiment 多个 client 共享）
+    client_to_experiments = defaultdict(list)
+    E = len(experiments)
+    if E == 0:
+        # 没有实验，直接返回空
+        return {cid: [] for cid in range(num_clients)}
+
+    if num_clients <= E:
+        # 原逻辑：对 experiments 做 round-robin 到 clients
+        for i, exp in enumerate(experiments):
+            cid = i % num_clients
+            client_to_experiments[cid].append(exp)
+    else:
+        # 允许实验复用：确保每个 client 至少拿到 1 个实验
+        for cid in range(num_clients):
+            exp = experiments[cid % E]
+            client_to_experiments[cid].append(exp)
+        # 如果你希望更多实验分配（例如平均一些多余的实验），也可以继续循环分配：
+        # extra = max(0, E - num_clients)
+        # for k in range(extra):
+        #     cid = k % num_clients
+        #     exp = experiments[(num_clients + k) % E]
+        #     client_to_experiments[cid].append(exp)
+
+    # 4) 标签互斥：按客户端把 label 划分成 disjoint subsets
     all_labels = sorted(set(metadata[label_col]))
     num_classes = len(all_labels)
     labels_per_client = np.array_split(all_labels, num_clients)  # disjoint assignment
 
+    # 5) 实际分配索引：对每个 client 的每个 experiment、每个允许的 label，
+    #    从 remaining[(exp, y)] 里“取走”一段（不重复）
     client_indices = defaultdict(list)
 
     for cid in range(num_clients):
-        allowed_labels = set(labels_per_client[cid])
+        allowed_labels = list(labels_per_client[cid])
+        if len(allowed_labels) == 0:
+            continue
+
+        # Dirichlet 比例
         class_prop = np.random.dirichlet(alpha=np.ones(len(allowed_labels)) * rho)
+
+        # 避免 j 对不上，固定 label 顺序
         label_list = sorted(allowed_labels)
 
         for exp in client_to_experiments[cid]:
             for j, y in enumerate(label_list):
                 key = (exp, y)
-                if key not in group_dict:
+                if key not in remaining:
                     continue
-                indices = group_dict[key]
-                np.random.shuffle(indices)
-                prop = class_prop[j]
-                count = max(int(round(prop * len(indices))), min_samples_per_class)
-                client_indices[cid].extend(indices[:count])
+                pool = remaining[key]
+                if not pool:
+                    continue
 
-    # Optional: filter too-small clients
+                # 期望数量：按该 label 的 Dirichlet 比例决定
+                # 同时保证下限/上限（不能超过剩余池大小）
+                want = max(int(round(class_prop[j] * len(pool))), min_samples_per_class)
+                take = min(want, len(pool))
+                if take <= 0:
+                    continue
+
+                # 从剩余池“弹出” take 个，避免重复分配
+                take_idxs = pool[:take]
+                remaining[key] = pool[take:]  # 更新池
+
+                client_indices[cid].extend(take_idxs)
+
+    # 6) 可选：过滤过小客户端（按需）
     client_indices = {cid: idxs for cid, idxs in client_indices.items() if len(idxs) >= 4}
 
     return client_indices
@@ -672,46 +866,132 @@ def partition_amazon_by_domain(metadata, num_clients):
 
     return client_indices
 
-def partition_amazon_disjoint_labels(metadata, num_clients, rho=0.3, seed=42, min_samples_per_class=10):
-    """
-    Partition Amazon clients by domain with disjoint labels and Dirichlet-controlled imbalance.
-    """
+# def partition_amazon_disjoint_labels(metadata, num_clients, rho=0.3, seed=42, min_samples_per_class=10):
+#     """
+#     Partition Amazon clients by domain with disjoint labels and Dirichlet-controlled imbalance.
+#     """
 
+#     np.random.seed(seed)
+#     domain_col = 'category'
+#     label_col = 'label'
+
+#     group_dict = defaultdict(list)
+#     for i, (d, y) in enumerate(zip(metadata[domain_col], metadata[label_col])):
+#         group_dict[(d, y)].append(i)
+
+#     domains = sorted(set(metadata[domain_col]))
+#     np.random.shuffle(domains)
+#     client_to_domains = defaultdict(list)
+#     for i, d in enumerate(domains):
+#         cid = i % num_clients
+#         client_to_domains[cid].append(d)
+
+#     all_labels = sorted(set(metadata[label_col]))
+#     labels_per_client = np.array_split(all_labels, num_clients)
+
+#     client_indices = defaultdict(list)
+#     for cid in range(num_clients):
+#         allowed_labels = set(labels_per_client[cid])
+#         class_prop = np.random.dirichlet(alpha=np.ones(len(allowed_labels)) * rho)
+#         label_list = sorted(allowed_labels)
+
+#         for d in client_to_domains[cid]:
+#             for j, y in enumerate(label_list):
+#                 key = (d, y)
+#                 if key not in group_dict:
+#                     continue
+#                 indices = group_dict[key]
+#                 np.random.shuffle(indices)
+#                 count = max(int(round(class_prop[j] * len(indices))), min_samples_per_class)
+#                 client_indices[cid].extend(indices[:count])
+
+#     return dict(client_indices)
+
+
+def partition_amazon_disjoint_labels(
+    metadata, num_clients, rho=0.3, seed=42, min_samples_per_class=10
+):
+    """
+    Partition Amazon by domain with disjoint labels + Dirichlet imbalance.
+    当 num_clients > #domains 时，允许 domain 复用（同一 domain 可分配给多个 client），
+    并对每个 (domain, label) 维护“剩余池”以避免样本重复。
+    """
     np.random.seed(seed)
     domain_col = 'category'
-    label_col = 'label'
+    label_col  = 'label'
 
+    # (domain, label) -> 全部样本索引
     group_dict = defaultdict(list)
     for i, (d, y) in enumerate(zip(metadata[domain_col], metadata[label_col])):
         group_dict[(d, y)].append(i)
 
+    # 为每个 (domain, label) 建立“剩余池”，打乱以便连续弹出不重复
+    remaining = {}
+    for key, idxs in group_dict.items():
+        buf = idxs.copy()
+        np.random.shuffle(buf)
+        remaining[key] = buf
+
+    # domain 列表
     domains = sorted(set(metadata[domain_col]))
     np.random.shuffle(domains)
-    client_to_domains = defaultdict(list)
-    for i, d in enumerate(domains):
-        cid = i % num_clients
-        client_to_domains[cid].append(d)
+    D = len(domains)
+    if D == 0:
+        return {cid: [] for cid in range(num_clients)}
 
+    # 将 domain 分配给 clients：num_clients <= D 时保持轮转；否则启用复用
+    client_to_domains = defaultdict(list)
+    if num_clients <= D:
+        # 经典轮转：每个 domain 只出现一次
+        for i, d in enumerate(domains):
+            cid = i % num_clients
+            client_to_domains[cid].append(d)
+    else:
+        # 复用：让每个 client 至少拿到一个 domain（近似均匀）
+        reps = math.ceil(num_clients / D)
+        cid = 0
+        for _ in range(reps):
+            for d in domains:
+                if cid >= num_clients:
+                    break
+                client_to_domains[cid].append(d)
+                cid += 1
+        # 如需让每个 client 拿到多个 domain，可在此继续循环 domains 追加分配
+
+    # 标签互斥：把所有标签 disjoint 切给不同 client
     all_labels = sorted(set(metadata[label_col]))
     labels_per_client = np.array_split(all_labels, num_clients)
 
+    # 实际分配样本：对每个 client 的每个 domain、其允许的 label，
+    # 从 remaining[(domain,label)] 的“池”里弹出，不会与其他 client 重复
     client_indices = defaultdict(list)
     for cid in range(num_clients):
-        allowed_labels = set(labels_per_client[cid])
+        allowed_labels = list(labels_per_client[cid])
+        if len(allowed_labels) == 0:
+            continue
+
+        # Dirichlet 控制该 client 内部各 label 的比例
         class_prop = np.random.dirichlet(alpha=np.ones(len(allowed_labels)) * rho)
-        label_list = sorted(allowed_labels)
+        label_list = sorted(allowed_labels)  # 固定顺序以匹配 class_prop 的下标
 
         for d in client_to_domains[cid]:
             for j, y in enumerate(label_list):
                 key = (d, y)
-                if key not in group_dict:
+                pool = remaining.get(key, [])
+                if not pool:
                     continue
-                indices = group_dict[key]
-                np.random.shuffle(indices)
-                count = max(int(round(class_prop[j] * len(indices))), min_samples_per_class)
-                client_indices[cid].extend(indices[:count])
+                want = max(int(round(class_prop[j] * len(pool))), min_samples_per_class)
+                take = min(want, len(pool))
+                if take <= 0:
+                    continue
+                take_idxs = pool[:take]
+                remaining[key] = pool[take:]  # 更新剩余池
+                client_indices[cid].extend(take_idxs)
 
-    return dict(client_indices)
+    # 可选：过滤过小客户端
+    client_indices = {cid: idxs for cid, idxs in client_indices.items() if len(idxs) >= 4}
+    return client_indices
+
 
 def partition_amazon_joint_dirichlet(metadata, num_clients, rho=0.3, seed=42, min_samples=10):
     """
@@ -1962,102 +2242,168 @@ def weighted_quantile(values, weights, q):
     cutoff = q * cum_w[-1]
     return v_sorted[np.searchsorted(cum_w, cutoff, side="right")]
 
-def weighted_scores_2(client_scores_dict, args, method='empirical_cdf'):
-    """
-    Compute importance-weighted conformity scores.
-    """
-    key = 'calib'
+# def weighted_scores_2(client_scores_dict, args, method='empirical_cdf'):
+#     """
+#     Compute importance-weighted conformity scores.
+#     """
+#     key = 'calib'
 
-    if method == 'FCP_full':
+#     if method == 'FCP_full':
     
-        global_sketch_scores = federated_sketching(client_scores_dict, args.sketch_method, args.sigma, args.bins, args.num_sketch)
+#         global_sketch_scores = federated_sketching(client_scores_dict, args.sketch_method, args.sigma, args.bins, args.num_sketch)
 
-        likelihood_ratios = estimate_empirical_likelihood_ratios_2(client_scores_dict, global_sketch_scores, min_cdf=1e-6)
+#         likelihood_ratios = estimate_empirical_likelihood_ratios_2(client_scores_dict, global_sketch_scores, min_cdf=1e-6)
 
-        # normalized_weights = normalize_client_weights_2(likelihood_ratios)
+#         # normalized_weights = normalize_client_weights_2(likelihood_ratios)
 
-        weighted_scores_dict = {}
-        for cid in client_scores_dict:
-            scores = client_scores_dict[cid][key]         # numpy array
-            # weights = normalized_weights[cid]             # numpy array
-            weights = likelihood_ratios[cid]             # numpy array
-            weighted = weights * scores
-            # weighted = 1.0 * scores
-            weighted_scores_dict[cid] = weighted
+#         weighted_scores_dict = {}
+#         for cid in client_scores_dict:
+#             scores = client_scores_dict[cid][key]         # numpy array
+#             # weights = normalized_weights[cid]             # numpy array
+#             weights = likelihood_ratios[cid]             # numpy array
+#             weighted = weights * scores
+#             # weighted = 1.0 * scores
+#             weighted_scores_dict[cid] = weighted
 
-            if np.all(weighted == 0):
-                print(f"[Client {cid}] Warning: all weighted scores are zero.")
+#             if np.all(weighted == 0):
+#                 print(f"[Client {cid}] Warning: all weighted scores are zero.")
 
-        return weighted_scores_dict, None
+#         return weighted_scores_dict, None
 
-    elif method == 'FCP_LS':
-        # Step 1: compute global statistics
-        label_counts, client_totals = estimate_client_label_counts(client_scores_dict, args.num_class)
-        global_counts, global_total = compute_global_label_counts(label_counts)
+#     elif method == 'FCP_LS':
+#         # Step 1: compute global statistics
+#         label_counts, client_totals = estimate_client_label_counts(client_scores_dict, args.num_class)
+#         global_counts, global_total = compute_global_label_counts(label_counts)
 
-        # Step 3: for each client, compute their own omega_y, p*_y, and weighted scores
-        all_weighted_scores = {}
-        all_p_star_dicts = {}
-        all_omega_y_dict = {}
+#         # Step 3: for each client, compute their own omega_y, p*_y, and weighted scores
+#         all_weighted_scores = {}
+#         all_p_star_dicts = {}
+#         all_omega_y_dict = {}
 
-        for cid in client_scores_dict:
-            omega_y = compute_omega_y(
-                target_client_id=cid,
-                label_counts=label_counts,
-                client_totals=client_totals,
-                global_counts=global_counts,
-                global_total=global_total,
-                num_classes=args.num_class,
-                sigma=args.dp_noise if hasattr(args, 'dp_noise') else 0.0
-            )
+#         for cid in client_scores_dict:
+#             omega_y = compute_omega_y(
+#                 target_client_id=cid,
+#                 label_counts=label_counts,
+#                 client_totals=client_totals,
+#                 global_counts=global_counts,
+#                 global_total=global_total,
+#                 num_classes=args.num_class,
+#                 sigma=args.dp_noise if hasattr(args, 'dp_noise') else 0.0
+#             )
 
-            # print(f"[Client {cid}] omega_y mean = {np.mean(omega_y):.4f}, max = {np.max(omega_y):.4f}, min = {np.min(omega_y):.4f}")
-            all_omega_y_dict[cid] = omega_y
-            # print("denom_sum =", denom_sum)
+#             # print(f"[Client {cid}] omega_y mean = {np.mean(omega_y):.4f}, max = {np.max(omega_y):.4f}, min = {np.min(omega_y):.4f}")
+#             all_omega_y_dict[cid] = omega_y
+#             # print("denom_sum =", denom_sum)
         
-        all_p_star_dicts = normalize_client_class_weights(all_omega_y_dict)
+#         all_p_star_dicts = normalize_client_class_weights(all_omega_y_dict)
+
+#         per_class_scores  = {y: [] for y in range(args.num_class)}
+#         per_class_weights = {y: [] for y in range(args.num_class)}
+
+#         for cid, cdict in client_scores_dict.items():
+#             omega = all_omega_y_dict[cid]                     # shape (C,)
+            
+#             calib_scores  = np.asarray(cdict["calib"], dtype=float)        # (n_calib,)
+#             calib_labels  = np.asarray(cdict["calib_labels"], dtype=int)   # (n_calib,)
+
+#             for y in range(args.num_class):
+#                 idx = (calib_labels == y)
+#                 if not np.any(idx):            
+#                     continue
+
+#                 scores_y = calib_scores[idx]                 # (n_y,)
+#                 w_y = np.full_like(scores_y, omega[y], dtype=float)
+#                 per_class_scores[y].append(scores_y)
+#                 per_class_weights[y].append(w_y)
+
+#         q_vec = np.full(args.num_class, np.inf, dtype=float)
+#         all_weighted_scores = {}     # class → (scores, weights)
+
+#         for y in range(args.num_class):
+
+#             if len(per_class_scores[y]) == 0:
+#                 all_weighted_scores[y] = (np.array([]), np.array([]))
+#                 continue 
+
+#             s = np.concatenate(per_class_scores[y])           # shape (Ny,)
+#             w = np.concatenate(per_class_weights[y]).astype(float)
+#             if w.sum() == 0:                                  
+#                 all_weighted_scores[y] = (s, w)  
+#                 continue
+#             # w /= w.sum()                                      
+#             q_vec[y] = weighted_quantile(s, w, 1 - args.alpha)
+#             all_weighted_scores[y] = (s, w)
+
+#         return all_weighted_scores, q_vec        
+
+#     else:
+#         raise ValueError(f"Unsupported method: {method}")
+
+
+def weighted_scores_2(client_scores_dict, args, method):
+    label_counts, client_totals = estimate_client_label_counts(client_scores_dict, args.num_class)
+    global_counts, global_total = compute_global_label_counts(label_counts)
+
+    omega_by_target = {}
+    for target_cid in client_scores_dict:
+        omega = compute_omega_y(
+            target_client_id=target_cid,
+            label_counts=label_counts,
+            client_totals=client_totals,
+            global_counts=global_counts,
+            global_total=global_total,
+            num_classes=args.num_class,
+            sigma=args.dp_noise if hasattr(args, 'dp_noise') else 0.0
+        )
+        omega = np.asarray(omega, dtype=float)
+        omega = np.maximum(omega, 0.0)  
+        omega_by_target[target_cid] = omega
+
+    q_by_target = {}
+    weighted_scores_by_target = {}  
+
+    for target_cid in client_scores_dict:
+        omega = omega_by_target[target_cid]
 
         per_class_scores  = {y: [] for y in range(args.num_class)}
         per_class_weights = {y: [] for y in range(args.num_class)}
 
         for cid, cdict in client_scores_dict.items():
-            omega = all_omega_y_dict[cid]                     # shape (C,)
-            
-            calib_scores  = np.asarray(cdict["calib"], dtype=float)        # (n_calib,)
-            calib_labels  = np.asarray(cdict["calib_labels"], dtype=int)   # (n_calib,)
+            calib_scores = np.asarray(cdict["calib"], dtype=float)
+            calib_labels = np.asarray(cdict["calib_labels"], dtype=int)
 
             for y in range(args.num_class):
                 idx = (calib_labels == y)
-                if not np.any(idx):            
+                if not np.any(idx):
                     continue
-
-                scores_y = calib_scores[idx]                 # (n_y,)
-                w_y = np.full_like(scores_y, omega[y], dtype=float)
+                scores_y = calib_scores[idx]
+                w_y = np.full(scores_y.shape, omega[y], dtype=float)  
                 per_class_scores[y].append(scores_y)
                 per_class_weights[y].append(w_y)
 
         q_vec = np.full(args.num_class, np.inf, dtype=float)
-        all_weighted_scores = {}     # class → (scores, weights)
+        all_weighted_scores = {}
 
         for y in range(args.num_class):
-
             if len(per_class_scores[y]) == 0:
                 all_weighted_scores[y] = (np.array([]), np.array([]))
-                continue 
-
-            s = np.concatenate(per_class_scores[y])           # shape (Ny,)
-            w = np.concatenate(per_class_weights[y]).astype(float)
-            if w.sum() == 0:                                  
-                all_weighted_scores[y] = (s, w)  
                 continue
-            w /= w.sum()                                      
+
+            s = np.concatenate(per_class_scores[y])
+            w = np.concatenate(per_class_weights[y]).astype(float)
+            w = np.maximum(w, 0.0)
+
+            if w.sum() == 0:
+                all_weighted_scores[y] = (s, w)
+                continue
+
             q_vec[y] = weighted_quantile(s, w, 1 - args.alpha)
             all_weighted_scores[y] = (s, w)
 
-        return all_weighted_scores, q_vec        
+        q_by_target[target_cid] = q_vec
+        weighted_scores_by_target[target_cid] = all_weighted_scores
 
-    else:
-        raise ValueError(f"Unsupported method: {method}")
+    return weighted_scores_by_target, q_by_target
 
 def fit_client_gmm(client_scores_dict):
     """
@@ -2376,7 +2722,7 @@ def compute_federated_global_quantile_2(client_scores_dict, weight_dict, args, r
 
         # diff = v_all - qhat
         # loss = torch.mean((args.alpha - (diff < 0).float()) * diff)
-        loss = loss = torch.mean(torch.where(V >= qhat, (1 - args.alpha) * (V - qhat), args.alpha * (qhat - V)) * W)
+        loss = torch.mean(torch.where(V >= qhat, (1 - args.alpha) * (V - qhat), args.alpha * (qhat - V)) * W)
 
         loss.backward()
         optimizer.step()
@@ -2624,14 +2970,15 @@ def global_conformal(val_scores_all, val_labels, qhat, client_scores=None, save_
 
 #     return global_calib_scores
 
-def compress_scores(scores):
-    td = TDigest()
+def compress_scores(scores, sketch_dimension=256):
+    td = TDigest(delta=sketch_dimension)
     for s in scores:
         td.update(s)
     return {'type': 'tdigest', 'sketch': td}
 
-def merge_tdigests(td_list):
-    merged = TDigest()
+def merge_tdigests(td_list, sketch_dimension=256):
+    # num_sketch = _ensure_scalar_int(num_sketch) 
+    merged = TDigest(delta=sketch_dimension)
     for td in td_list:
         for item in td.centroids_to_list():
             m = float(item['m'])
@@ -2639,9 +2986,10 @@ def merge_tdigests(td_list):
             merged.update(m, c)
     return merged
 
-def aggregate_sketches(sketches):
+def aggregate_sketches(sketches, sketch_dimension=256):
+    # num_sketch = _ensure_scalar_int(num_sketch) 
     td_list = [s['sketch'] for s in sketches]
-    return {'type': 'tdigest', 'sketch': merge_tdigests(td_list)}
+    return {'type': 'tdigest', 'sketch': merge_tdigests(td_list, sketch_dimension)}
 
 def construct_global_cdf_from_tdigest(sketch):
     centroids = sketch['sketch'].centroids_to_list()
@@ -2656,13 +3004,14 @@ def construct_global_cdf_from_tdigest(sketch):
     cum_weights /= cum_weights[-1]
     return interp1d(values, cum_weights, kind='linear', bounds_error=False, fill_value=(0.0, 1.0))
 
-def federated_sketching(client_scores_dict):
+def federated_sketching(client_scores_dict, sketch_dimension=256):
+    # num_sketch = _ensure_scalar_int(num_sketch) 
     sketches = []
     for cid in client_scores_dict:
         local_scores = np.array(client_scores_dict[cid]['calib'])
-        sketch = compress_scores(local_scores)
+        sketch = compress_scores(local_scores, sketch_dimension=sketch_dimension)
         sketches.append(sketch)
-    return aggregate_sketches(sketches)
+    return aggregate_sketches(sketches, sketch_dimension=sketch_dimension)
 
 def estimate_empirical_likelihood_ratios_3(client_scores_dict, global_cdf_fn, t, min_cdf=1e-6):
     client_weights = {}
@@ -2681,7 +3030,7 @@ def estimate_empirical_likelihood_ratios_3(client_scores_dict, global_cdf_fn, t,
 
 def weighted_scores_accurate(client_scores_dict, args):
     key = 'calib'
-    aggregated_sketch = federated_sketching(client_scores_dict)
+    aggregated_sketch = federated_sketching(client_scores_dict, sketch_dimension=args.sketch_dimension)
     global_cdf_fn = construct_global_cdf_from_tdigest(aggregated_sketch)
     likelihood_ratios = estimate_empirical_likelihood_ratios_3(client_scores_dict, global_cdf_fn, args.t)
 
@@ -2916,3 +3265,927 @@ def visualize_client_joint_distribution(metadata, client_partition):
         plt.show()
 
 
+def construct_pdf_from_tdigest(sketch, eps=1e-12):
+    """
+    Piecewise PDF approximation from TDigest centroids.
+    Each centroid has mass c at location m. Convert mass -> density by dividing by local bin width.
+    """
+    centroids = sketch['sketch'].centroids_to_list()
+    m = np.array([float(c['m']) for c in centroids], dtype=np.float64)
+    c = np.array([float(c['c']) for c in centroids], dtype=np.float64)
+
+    idx = np.argsort(m)
+    m, c = m[idx], c[idx]
+
+    Z = c.sum()
+    if Z <= 0:
+        raise ValueError("TDigest has non-positive total mass.")
+    p_mass = c / Z
+
+    # edges are midpoints between centroids
+    edges = np.empty(len(m) + 1, dtype=np.float64)
+    if len(m) > 1:
+        edges[1:-1] = 0.5 * (m[:-1] + m[1:])
+        edges[0] = m[0] - 0.5 * (m[1] - m[0])
+        edges[-1] = m[-1] + 0.5 * (m[-1] - m[-2])
+    else:
+        edges[0], edges[-1] = m[0] - 1.0, m[0] + 1.0
+
+    widths = np.maximum(edges[1:] - edges[:-1], eps)
+    density = np.maximum(p_mass / widths, eps)
+
+    return interp1d(m, density, kind="linear", bounds_error=False,
+                    fill_value=(density[0], density[-1]))
+
+def construct_pdf_from_hist(scores, bins=200, eps=1e-12):
+    scores = np.asarray(scores, dtype=np.float64)
+    lo, hi = float(scores.min()), float(scores.max())
+    pad = 1e-6 * (hi - lo + 1.0)
+    lo, hi = lo - pad, hi + pad
+
+    hist, edges = np.histogram(scores, bins=bins, range=(lo, hi), density=True)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    hist = np.maximum(hist, eps)
+
+    return interp1d(centers, hist, kind="linear", bounds_error=False,
+                    fill_value=(hist[0], hist[-1]))
+
+def estimate_empirical_likelihood_ratios_4(
+    client_scores_dict,
+    target_cid,
+    source_pdf_fn,
+    target_pdf_fn,
+    t=1.0,
+    eps=1e-12,
+    clip=(1e-3, 1e3),
+):
+    """
+    weights for each calibration score v:
+        w(v) = (p_target(v) / p_source(v))^t
+    """
+    client_weights = {}
+    for cid, data in client_scores_dict.items():
+        v = np.asarray(data["calib"], dtype=np.float64)
+
+        p_s = np.maximum(source_pdf_fn(v), eps)
+        p_t = np.maximum(target_pdf_fn(v), eps)
+
+        w = np.exp(t * (np.log(p_t) - np.log(p_s)))  # (p_t/p_s)^t
+        # w = np.exp(t * (np.log(p_s) - np.log(p_t)))  # (p_t/p_s)^t
+
+        if clip is not None:
+            w = np.clip(w, clip[0], clip[1])
+
+        client_weights[cid] = w.astype(np.float32)
+
+    return client_weights
+
+# def weighted_scores_accurate_2(client_scores_dict, args):
+#     key = "calib"
+
+#     # 1) sketch + global cdf
+#     aggregated_sketch = federated_sketching(client_scores_dict)
+#     global_cdf_fn = construct_global_cdf_from_tdigest(aggregated_sketch)
+#     likelihood_ratios = estimate_empirical_likelihood_ratios_3(client_scores_dict, global_cdf_fn, args.t)
+
+#     # 3) outputs for compute_federated_global_quantile_3
+#     scores_dict = {}   # ORIGINAL scores, not multiplied
+#     weights_dict = {}  # weights aligned with scores
+
+#     for cid in client_scores_dict:
+#         scores = np.array(client_scores_dict[cid][key], dtype=np.float32)
+#         weights = np.array(likelihood_ratios[cid], dtype=np.float32)
+
+#         if scores.shape[0] != weights.shape[0]:
+#             raise ValueError(f"[Client {cid}] scores len {len(scores)} != weights len {len(weights)}")
+
+#         scores_dict[cid] = {key: scores}   # keep same nested structure expected by q3 (key='calib')
+#         weights_dict[cid] = weights
+
+#         if np.all(weights == 0):
+#             print(f"[Client {cid}] Warning: all weights are zero.")
+#         if np.all(scores == 0):
+#             print(f"[Client {cid}] Warning: all scores are zero.")
+
+#     return scores_dict, weights_dict
+
+def weighted_scores_accurate_2(client_scores_dict, args, target_cid):
+    key = "calib"
+
+    # 1) pooled/source pdf via tdigest sketch
+    aggregated_sketch = federated_sketching(
+        client_scores_dict,
+        sketch_dimension=getattr(args, "sketch_dimension", 100)
+    )
+    source_pdf_fn = construct_pdf_from_tdigest(aggregated_sketch)
+
+    # 2) target pdf from target client's calib scores
+    target_scores = np.asarray(client_scores_dict[target_cid][key], dtype=np.float64)
+    target_pdf_fn = construct_pdf_from_hist(
+        target_scores,
+        bins=getattr(args, "pdf_bins", 200)
+    )
+
+    # 3) build outputs in the EXACT format expected by compute_federated_global_quantile_3
+    scores_dict = {}   # scores_dict[cid] = {"calib": scores}
+    weights_dict = {}  # weights_dict[cid] = weights aligned with scores_dict[cid]["calib"]
+
+    for source_cid in client_scores_dict:
+        v = np.asarray(client_scores_dict[source_cid][key], dtype=np.float64)
+
+        p_s = np.maximum(source_pdf_fn(v), 1e-12)   # pooled source pdf
+        p_t = np.maximum(target_pdf_fn(v), 1e-12)   # target pdf
+
+        w = np.exp(getattr(args, "t", 1.0) * (np.log(p_t) - np.log(p_s)))
+
+        if hasattr(args, "w_clip") and args.w_clip is not None:
+            w = np.clip(w, args.w_clip[0], args.w_clip[1])
+
+        scores_dict[source_cid] = {key: v.astype(np.float32)}
+        weights_dict[source_cid] = w.astype(np.float32)
+
+    return scores_dict, weights_dict
+
+
+def compute_federated_global_quantile_3(
+    client_scores_dict,
+    weight_dict,
+    args,
+    *,
+    key="calib",
+    use_qr=False,
+    w_x=None,
+    return_loss_curve=False,
+):
+    # -----------------------------
+    # Helpers
+    # -----------------------------
+    def _extract_scores(cid):
+        v = client_scores_dict[cid]
+        if isinstance(v, dict):
+            v = v[key]
+        return torch.as_tensor(v, dtype=torch.float32)
+
+    def _extract_weights(cid):
+        return torch.as_tensor(weight_dict[cid], dtype=torch.float32)
+
+    def _weighted_quantile_discrete(V, W, q_level):
+        """
+        Smallest v such that cum_weight/total_weight >= q_level.
+        """
+        W = W.clamp_min(0.0)
+        total = float(W.sum().item())
+        if total <= 0:
+            # degenerate: fall back to max
+            return float(V.max().item())
+
+        idx = torch.argsort(V)
+        V_sorted = V[idx]
+        W_sorted = W[idx]
+        cum = torch.cumsum(W_sorted, dim=0) / (total + 1e-12)
+
+        # first index where cum >= q_level
+        j = torch.searchsorted(
+            cum,
+            torch.tensor(q_level, dtype=cum.dtype, device=cum.device),
+            right=False,
+        )
+        j = int(torch.clamp(j, 0, V_sorted.numel() - 1).item())
+        return float(V_sorted[j].item())
+
+    def _neurips19_adjusted_threshold(V, W, alpha, w_x_scalar):
+        """
+        NeurIPS'19: include w(x) via extra mass at +infty.
+        Find smallest finite q such that:
+            sum_{V_i <= q} W_i >= (1-alpha)*(sumW + w_x)
+        If impossible, return +inf.
+        """
+        W = W.clamp_min(0.0)
+        S = float(W.sum().item())
+        target = (1.0 - alpha) * (S + float(w_x_scalar))
+
+        if target > S + 1e-12:
+            return float("inf")
+
+        q_level = target / (S + 1e-12)  # reduce to a finite-part weighted quantile level
+        q_level = min(max(q_level, 0.0), 1.0)
+        return _weighted_quantile_discrete(V, W, q_level)
+
+    def _qr_weighted_pinball(V, W, alpha, lr, num_epochs):
+        """
+        Minimize normalized weighted pinball loss:
+            sum_i W_i * pinball(V_i, q) / sum_i W_i
+        """
+        W = W.clamp_min(0.0)
+        denom = W.sum() + 1e-12
+
+        # Good init: unweighted quantile (or median) is usually fine
+        init = float(torch.quantile(V, 1.0 - alpha).item())
+        qhat = torch.tensor(init, dtype=torch.float32, requires_grad=True)
+
+        opt = torch.optim.Adam([qhat], lr=lr)
+        curve = []
+
+        for i in range(num_epochs):
+            opt.zero_grad()
+            per = torch.where(
+                V >= qhat,
+                (1.0 - alpha) * (V - qhat),
+                alpha * (qhat - V),
+            )
+            loss = (per * W).sum() / denom
+            loss.backward()
+            opt.step()
+
+            curve.append(float(loss.item()))
+            if i % 50 == 0:
+                print(f"Epoch {i:03d} | Quantile: {qhat.item():.6f} | W-Norm Pinball: {loss.item():.6f}")
+
+        return float(qhat.item()), curve
+
+    # -----------------------------
+    # Build global tensors
+    # -----------------------------
+    all_scores, all_weights = [], []
+    for cid in client_scores_dict:
+        v = _extract_scores(cid)
+        w = _extract_weights(cid)
+        if v.numel() != w.numel():
+            raise ValueError(f"[Client {cid}] score length {v.numel()} != weight length {w.numel()}")
+        all_scores.append(v)
+        all_weights.append(w)
+
+    V = torch.cat(all_scores, dim=0)
+    W = torch.cat(all_weights, dim=0)
+
+    alpha = float(args.alpha)
+
+
+    W_pos = W.clamp_min(0.0)
+    S = float(W_pos.sum().item())
+    S2 = float((W_pos ** 2).sum().item())
+    N = W_pos.numel()
+    ESS = (S * S) / (S2 + 1e-12)
+
+    print("[Actual quantile weights]")
+    print("N =", N)
+    print("meanW =", float(W_pos.mean().item()))
+    print("stdW =", float(W_pos.std(unbiased=False).item()))
+    print("ESS/n =", ESS / N)
+
+    # S = float(W.clamp_min(0).sum().item())
+    # W2 = float((W.clamp_min(0)**2).sum().item())
+    # ESS = (S*S) / (W2 + 1e-12)
+    # print(f"[Global] N={V.numel()}  sumW={S:.3g}  ESS={ESS:.1f}  max/mean={float(W.max()/ (W.mean()+1e-12)):.2f}")
+
+    # -----------------------------
+    # Case 1: no test-point weight
+    # -----------------------------
+    if w_x is None:
+        if use_qr:
+            qhat, curve = _qr_weighted_pinball(V, W, alpha, lr=float(args.lr), num_epochs=int(args.num_epochs))
+        else:
+            qhat = _weighted_quantile_discrete(V, W, q_level=1.0 - alpha)
+            curve = []
+        return (qhat, curve) if return_loss_curve else (qhat, curve)
+
+    # -----------------------------
+    # Case 2: with test-point weight(s) w(x)
+    # NeurIPS'19 adjustment is naturally defined for the DISCRETE estimator.
+    # For simplicity/minimal code: always use discrete here.
+    # -----------------------------
+    # Normalize w_x input
+    if isinstance(w_x, (int, float)):
+        qx = _neurips19_adjusted_threshold(V, W, alpha, float(w_x))
+        curve = []
+        return (qx, curve) if return_loss_curve else (qx, curve)
+
+    # list / tensor of w_x
+    if isinstance(w_x, torch.Tensor):
+        w_list = w_x.detach().cpu().flatten().tolist()
+    else:
+        w_list = list(w_x)
+
+    q_list = [_neurips19_adjusted_threshold(V, W, alpha, wxi) for wxi in w_list]
+    curve = []
+    return (q_list, curve) if return_loss_curve else (q_list, curve)
+
+
+def global_conformal_2(val_scores_all, val_labels, qhat, client_id=None, save_path=None):
+    """
+    Evaluate conformal metrics on ONE target client's test set.
+    Returns per-example coverages and setSizes (arrays).
+    Optionally appends ONE row to CSV (coverage + avg_set_size).
+    """
+    standard_preds = create_prediction_sets(val_scores_all, qhat)
+    coverages, setSizes = compute_Coverages_Sizes(standard_preds, val_labels)
+
+    marginal_cov = float(np.mean(coverages))
+    avg_set_size = float(np.mean(setSizes))
+
+    if client_id is None:
+        client_id = "target"
+
+    # append per-client row if requested
+    if save_path:
+        row = {
+            "client_id": client_id,
+            "coverage": marginal_cov,
+            "avg_set_size": avg_set_size,
+        }
+        df = pd.DataFrame([row])
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        if os.path.exists(save_path):
+            df.to_csv(save_path, mode="a", header=False, index=False)
+        else:
+            df.to_csv(save_path, index=False)
+
+    return coverages, setSizes
+
+def global_conformal_per_class_2(val_scores_all, val_labels, qhat, client_id=None, save_path=None):
+    '''
+    Compute marginal and per-client conformal metrics, optionally save to CSV.
+    '''
+    # standard_preds = create_prediction_sets(val_scores_all, qhat)
+    standard_preds = create_prediction_sets_per_class(val_scores_all, qhat)
+
+    (coverages, setSizes) = compute_Coverages_Sizes(standard_preds, val_labels)
+
+    marginal_cov = float(np.mean(coverages))
+    avg_set_size = float(np.mean(setSizes))
+
+    if client_id is None:
+        client_id = "target"
+
+    # append per-client row if requested
+    if save_path:
+        row = {
+            "client_id": client_id,
+            "coverage": marginal_cov,
+            "avg_set_size": avg_set_size,
+        }
+        df = pd.DataFrame([row])
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        if os.path.exists(save_path):
+            df.to_csv(save_path, mode="a", header=False, index=False)
+        else:
+            df.to_csv(save_path, index=False)
+
+    return coverages, setSizes
+
+
+def squash_to_unit(v: np.ndarray, s: float = 1.0, kind: str = "atan") -> np.ndarray:
+    """
+    Monotone map from R -> (0,1) to avoid manual (L,U) for different score types (HPS/APS/etc).
+    - kind="atan": 0.5 + arctan(v/s)/pi
+    - kind="sigmoid": 1/(1+exp(-v/s))
+    """
+    v = np.asarray(v, dtype=np.float64)
+    s = float(s)
+    if s <= 0:
+        raise ValueError("squash scale s must be > 0")
+
+    if kind == "atan":
+        return 0.5 + np.arctan(v / s) / np.pi
+    elif kind == "sigmoid":
+        # stable sigmoid
+        x = np.clip(v / s, -60.0, 60.0)
+        return 1.0 / (1.0 + np.exp(-x))
+    else:
+        raise ValueError(f"Unknown squash kind: {kind}")
+
+
+# ----------------------------------------
+# 2) DP histogram counts (Gaussian mech)
+# ----------------------------------------
+def dp_histogram_counts_unit_interval(
+    u: np.ndarray,
+    bins: int,
+    eps: float,
+    delta: float,
+    seed: int | None = None,
+):
+    """
+    Record-level (eps,delta)-DP Gaussian mechanism on histogram COUNTS over [0,1].
+
+    - Adjacent datasets differ by one record.
+    - L2 sensitivity of histogram count vector is 1.
+    - sigma = sqrt(2 ln(1.25/delta)) / eps
+
+    Returns:
+        noisy_counts: shape (bins,)
+        edges: shape (bins+1,), fixed [0,1]
+    """
+    if eps is None or delta is None:
+        raise ValueError("Need eps and delta for DP histogram.")
+    eps = float(eps)
+    delta = float(delta)
+    if eps <= 0 or not (0 < delta < 1):
+        raise ValueError("Invalid eps/delta.")
+
+    rng = np.random.default_rng(seed)
+
+    u = np.asarray(u, dtype=np.float64)
+    # fixed public range [0,1]
+    u = np.clip(u, 0.0, 1.0)
+
+    counts, edges = np.histogram(u, bins=bins, range=(0.0, 1.0), density=False)
+
+    sigma = np.sqrt(2.0 * np.log(1.25 / delta)) / eps
+    noisy = counts.astype(np.float64) + rng.normal(0.0, sigma, size=counts.shape)
+
+    # post-processing (DP preserved)
+    noisy = np.maximum(noisy, 0.0)
+    return noisy, edges
+
+
+# ----------------------------------------
+# 3) Build pdf(v) from noisy histogram
+# ----------------------------------------
+def pdf_from_noisy_counts(noisy_counts, edges, eps_floor: float = 1e-12):
+    """
+    Build a piecewise-linear PDF over [0,1] from noisy histogram counts.
+    Returns callable pdf_fn(u).
+    """
+    noisy_counts = np.asarray(noisy_counts, dtype=np.float64)
+    edges = np.asarray(edges, dtype=np.float64)
+    widths = np.maximum(edges[1:] - edges[:-1], eps_floor)
+
+    Z = noisy_counts.sum()
+    if Z <= eps_floor:
+        # fallback to uniform density on [0,1] (post-processing)
+        dens = np.ones_like(noisy_counts, dtype=np.float64)
+        dens = dens / np.maximum(dens.sum(), eps_floor)
+        dens = dens / widths
+    else:
+        dens = (noisy_counts / Z) / widths
+
+    dens = np.maximum(dens, eps_floor)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    return interp1d(
+        centers,
+        dens,
+        kind="linear",
+        bounds_error=False,
+        fill_value=(dens[0], dens[-1]),
+        assume_sorted=True,
+    )
+
+
+# -------------------------------------------------------------------
+# FINAL: drop-in replacement that returns (scores_dict, weights_dict)
+# -------------------------------------------------------------------
+def weighted_scores_accurate_2_dp(client_scores_dict, args, target_cid):
+    """
+    FINAL version: DP + no manual (L,U) + fits your compute_federated_global_quantile_3 format.
+
+    Pipeline (record-level Gaussian DP):
+      1) For each client, squash raw scores v -> u in (0,1) with monotone map g
+      2) Each client releases DP histogram counts on u over [0,1]
+      3) Server constructs:
+           - pooled/source pdf  p_s(u): sum noisy counts over clients -> pdf
+           - target pdf         p_t(u): target client's noisy counts -> pdf
+      4) Importance weights for each source client sample:
+           w = (p_t(u) / p_s(u))^t  (optionally clipped)
+      5) Return:
+           scores_dict[cid] = {"calib": original v (float32)}   # keep your downstream unchanged
+           weights_dict[cid] = weights aligned with that v
+
+    Notes:
+      - DP is applied ONLY to the histogram counts. Everything after is post-processing.
+      - Because we squash to u in [0,1], we never need to set (L,U) per score type.
+
+    Required args:
+      args.dp_epsilon, args.dp_delta
+    Optional args:
+      args.pdf_bins (default 200)
+      args.t (default 1.0)
+      args.w_clip (tuple (low, high) or None)
+      args.squash_kind in {"atan","sigmoid"} (default "atan")
+      args.squash_s (default 1.0)  # scale of squash
+      args.dp_seed (default None)  # for reproducibility
+      args.pdf_eps_floor (default 1e-12)
+    """
+    key = "calib"
+
+    # --- read args ---
+    B = int(getattr(args, "pdf_bins", 200))
+    eps = getattr(args, "dp_epsilon", None)
+    delta = getattr(args, "dp_delta", None)
+    if eps is None or delta is None:
+        raise ValueError("Please set args.dp_epsilon and args.dp_delta for DP experiment.")
+
+    t = float(getattr(args, "t", 1.0))
+    w_clip = getattr(args, "w_clip", None)
+
+    squash_kind = getattr(args, "squash_kind", "atan")
+    squash_s = float(getattr(args, "squash_s", 1.0))
+
+    dp_seed = getattr(args, "dp_seed", None)
+    pdf_eps_floor = float(getattr(args, "pdf_eps_floor", 1e-12))
+
+    # --- target DP histogram -> target pdf ---
+    target_v = np.asarray(client_scores_dict[target_cid][key], dtype=np.float64)
+    target_u = squash_to_unit(target_v, s=squash_s, kind=squash_kind)
+    tgt_counts, edges = dp_histogram_counts_unit_interval(
+        target_u, bins=B, eps=eps, delta=delta,
+        seed=None if dp_seed is None else int(dp_seed) + 10_000 + int(hash(target_cid) % 10_000)
+    )
+    target_pdf_fn = pdf_from_noisy_counts(tgt_counts, edges, eps_floor=pdf_eps_floor)
+
+    # --- pooled/source DP histogram: sum per-client DP counts ---
+    pooled_counts = np.zeros(B, dtype=np.float64)
+    for cid in client_scores_dict:
+        v = np.asarray(client_scores_dict[cid][key], dtype=np.float64)
+        u = squash_to_unit(v, s=squash_s, kind=squash_kind)
+        cts, _ = dp_histogram_counts_unit_interval(
+            u, bins=B, eps=eps, delta=delta,
+            seed=None if dp_seed is None else int(dp_seed) + int(hash(cid) % 1_000_000)
+        )
+        pooled_counts += cts
+    source_pdf_fn = pdf_from_noisy_counts(pooled_counts, edges, eps_floor=pdf_eps_floor)
+
+    # --- build outputs: keep original v in scores_dict, compute weights using u ---
+    scores_dict = {}
+    weights_dict = {}
+
+    for source_cid in client_scores_dict:
+        v = np.asarray(client_scores_dict[source_cid][key], dtype=np.float64)
+        u = squash_to_unit(v, s=squash_s, kind=squash_kind)
+
+        p_s = np.maximum(source_pdf_fn(u), pdf_eps_floor)
+        p_t = np.maximum(target_pdf_fn(u), pdf_eps_floor)
+
+        # w = (p_t/p_s)^t
+        w = np.exp(t * (np.log(p_t) - np.log(p_s)))
+
+        # if w_clip is not None:
+        #     w = np.clip(w, float(w_clip[0]), float(w_clip[1]))
+
+        scores_dict[source_cid] = {key: v.astype(np.float32)}
+        weights_dict[source_cid] = w.astype(np.float32)
+
+    return scores_dict, weights_dict
+
+
+import numpy as np
+
+def compute_normalized_ess(weights_dict, eps=1e-12, return_details=True):
+    """
+    Compute normalized effective sample size (ESS/n) from federated weights.
+
+    Expected input:
+        weights_dict[cid] = np.ndarray of weights aligned with scores_dict[cid]["calib"]
+
+    ESS = (sum_i w_i)^2 / sum_i w_i^2
+    normalized ESS = ESS / n
+
+    Args:
+        weights_dict: dict mapping client id -> 1D array-like weights
+        eps: numerical floor to avoid division by zero
+        return_details: if True, return additional diagnostics
+
+    Returns:
+        If return_details=True:
+            dict with ess, ess_over_n, n, w_mean, w_std, w_min, w_50, w_90, w_99, w_max
+        Else:
+            float, ESS/n
+    """
+    all_weights = []
+
+    for cid, w in weights_dict.items():
+        w = np.asarray(w, dtype=np.float64).reshape(-1)
+        if w.size == 0:
+            continue
+        all_weights.append(w)
+
+    if len(all_weights) == 0:
+        raise ValueError("weights_dict contains no weights.")
+
+    w = np.concatenate(all_weights, axis=0)
+
+    # Remove invalid weights if any.
+    valid = np.isfinite(w)
+    if not np.all(valid):
+        w = w[valid]
+
+    if w.size == 0:
+        raise ValueError("All weights are non-finite.")
+
+    # ESS assumes nonnegative weights.
+    if np.any(w < 0):
+        raise ValueError("ESS is only valid for nonnegative weights.")
+
+    n = w.size
+    sum_w = np.sum(w)
+    sum_w2 = np.sum(w ** 2)
+
+    ess = (sum_w ** 2) / max(sum_w2, eps)
+    ess_over_n = ess / n
+
+    if not return_details:
+        return float(ess_over_n)
+
+    return {
+        "n": int(n),
+        "ess": float(ess),
+        "ess_over_n": float(ess_over_n),
+        "w_mean": float(np.mean(w)),
+        "w_std": float(np.std(w)),
+        "w_min": float(np.min(w)),
+        "w_50": float(np.quantile(w, 0.50)),
+        "w_90": float(np.quantile(w, 0.90)),
+        "w_99": float(np.quantile(w, 0.99)),
+        "w_max": float(np.max(w)),
+    }
+
+def _copy_client_scores(client_scores):
+    """
+    Deep-copy only numpy-array-like fields in client_scores.
+    Keeps the same structure:
+        client_scores[cid]["calib"], ["calib_labels"], ["test"], ["test_labels"], ...
+    """
+    out = {}
+    for cid, data in client_scores.items():
+        out[cid] = {}
+        for k, v in data.items():
+            if isinstance(v, np.ndarray):
+                out[cid][k] = v.copy()
+            else:
+                out[cid][k] = copy.deepcopy(v)
+    return out
+
+
+def thin_target_calib_near_quantile(
+    client_scores,
+    target_cid,
+    alpha,
+    keep_rate,
+    gamma=0.05,
+    seed=0,
+    min_calib=20,
+):
+    """
+    Low-overlap stress test.
+
+    For the target client, find the quantile-relevant region:
+        [Q_{1-alpha-gamma}, Q_{1-alpha+gamma}]
+    and randomly keep only `keep_rate` fraction of calibration scores inside that region.
+
+    This artificially lowers local score density near the conformal threshold.
+    """
+    rng = np.random.default_rng(seed)
+
+    stressed = _copy_client_scores(client_scores)
+
+    calib = np.asarray(stressed[target_cid]["calib"])
+    n0 = len(calib)
+
+    if n0 == 0:
+        raise ValueError(f"Client {target_cid} has empty calibration scores.")
+
+    q_center_level = 1.0 - alpha
+    q_low_level = max(0.0, q_center_level - gamma)
+    q_high_level = min(1.0, q_center_level + gamma)
+
+    q_low = float(np.quantile(calib, q_low_level))
+    q_high = float(np.quantile(calib, q_high_level))
+    q_center = float(np.quantile(calib, q_center_level))
+
+    in_band = (calib >= q_low) & (calib <= q_high)
+    outside_band = ~in_band
+
+    band_indices = np.where(in_band)[0]
+    outside_indices = np.where(outside_band)[0]
+
+    # If keep_rate=1, no thinning.
+    if keep_rate >= 1.0:
+        keep_indices = np.arange(n0)
+    else:
+        keep_band_mask = rng.random(len(band_indices)) < keep_rate
+        kept_band_indices = band_indices[keep_band_mask]
+        keep_indices = np.concatenate([outside_indices, kept_band_indices])
+
+        # Safety: avoid degenerate target calibration set.
+        if len(keep_indices) < min_calib:
+            extra_needed = min_calib - len(keep_indices)
+            removed_band_indices = np.setdiff1d(band_indices, kept_band_indices, assume_unique=False)
+            if len(removed_band_indices) > 0:
+                extra = rng.choice(
+                    removed_band_indices,
+                    size=min(extra_needed, len(removed_band_indices)),
+                    replace=False,
+                )
+                keep_indices = np.concatenate([keep_indices, extra])
+
+        keep_indices = np.sort(keep_indices)
+
+    # Apply the same mask to calib-aligned fields only.
+    for key in ["calib", "calib_labels"]:
+        if key in stressed[target_cid]:
+            arr = np.asarray(stressed[target_cid][key])
+            stressed[target_cid][key] = arr[keep_indices]
+
+    n1 = len(stressed[target_cid]["calib"])
+    n_band0 = int(in_band.sum())
+
+    # Actual kept fraction inside the band.
+    if n_band0 > 0:
+        n_band1 = int(((stressed[target_cid]["calib"] >= q_low) &
+                       (stressed[target_cid]["calib"] <= q_high)).sum())
+        actual_band_keep_rate = n_band1 / n_band0
+    else:
+        n_band1 = 0
+        actual_band_keep_rate = np.nan
+
+    stress_info = {
+        "q_center": q_center,
+        "q_low": q_low,
+        "q_high": q_high,
+        "q_low_level": q_low_level,
+        "q_high_level": q_high_level,
+        "n_calib_before": int(n0),
+        "n_calib_after": int(n1),
+        "n_band_before": int(n_band0),
+        "n_band_after": int(n_band1),
+        "requested_keep_rate": float(keep_rate),
+        "actual_band_keep_rate": float(actual_band_keep_rate),
+    }
+
+    return stressed, stress_info
+
+
+def estimate_hist_density_at_value(scores, value, bins=200, eps=1e-12):
+    """
+    Simple diagnostic: histogram density estimate at a value.
+    Used only for reporting local density near q_{1-alpha}.
+    """
+    scores = np.asarray(scores, dtype=np.float64)
+    if len(scores) < 2:
+        return np.nan
+
+    lo, hi = float(scores.min()), float(scores.max())
+    pad = 1e-6 * (hi - lo + 1.0)
+    hist, edges = np.histogram(scores, bins=bins, range=(lo - pad, hi + pad), density=True)
+    hist = np.maximum(hist, eps)
+
+    idx = np.searchsorted(edges, value, side="right") - 1
+    idx = int(np.clip(idx, 0, len(hist) - 1))
+    return float(hist[idx])
+
+
+def weighted_scores_accurate_with_floor(client_scores_dict, args, target_cid, eps_floor=1e-12):
+    """
+    Same structure as weighted_scores_accurate_2, but exposes the density floor.
+
+    Your current weighted_scores_accurate_2 uses:
+        p_s = max(source_pdf_fn(v), 1e-12)
+        p_t = max(target_pdf_fn(v), 1e-12)
+        w = exp(t * (log p_t - log p_s))
+
+    This version allows eps_floor sweep for unstabilized vs stabilized comparison.
+    """
+    key = "calib"
+
+    aggregated_sketch = federated_sketching(
+        client_scores_dict,
+        sketch_dimension=getattr(args, "sketch_dimension", 100)
+    )
+    source_pdf_fn = construct_pdf_from_tdigest(aggregated_sketch)
+
+    target_scores = np.asarray(client_scores_dict[target_cid][key], dtype=np.float64)
+    target_pdf_fn = construct_pdf_from_hist(
+        target_scores,
+        bins=getattr(args, "pdf_bins", 200),
+        eps=eps_floor,
+    )
+
+    scores_dict = {}
+    weights_dict = {}
+
+    for source_cid in client_scores_dict:
+        v = np.asarray(client_scores_dict[source_cid][key], dtype=np.float64)
+
+        p_s = np.maximum(source_pdf_fn(v), eps_floor)
+        p_t = np.maximum(target_pdf_fn(v), eps_floor)
+
+        w = np.exp(float(getattr(args, "t", 1.0)) * (np.log(p_t) - np.log(p_s)))
+
+        if hasattr(args, "w_clip") and args.w_clip is not None:
+            w = np.clip(w, float(args.w_clip[0]), float(args.w_clip[1]))
+
+        scores_dict[source_cid] = {key: v.astype(np.float32)}
+        weights_dict[source_cid] = w.astype(np.float32)
+
+    return scores_dict, weights_dict
+
+
+def save_weight_mean_var(weights_dict, save_path, dataset, method, score, partition, seed, target_client_id):
+    """
+    Save mean and variance of importance weights for one target client.
+    """
+    all_weights = []
+
+    for _, w in weights_dict.items():
+        if isinstance(w, dict):
+            w = w.get("calib", None)
+
+        if w is None:
+            continue
+
+        if hasattr(w, "detach"):
+            w = w.detach().cpu().numpy()
+
+        w = np.asarray(w, dtype=float).reshape(-1)
+        w = w[np.isfinite(w)]
+
+        if len(w) > 0:
+            all_weights.append(w)
+
+    if len(all_weights) == 0:
+        return
+
+    all_weights = np.concatenate(all_weights)
+
+    row = pd.DataFrame([{
+        "dataset": dataset,
+        "method": method,
+        "score": score,
+        "partition": partition,
+        "seed": seed,
+        "target_client_id": target_client_id,
+        "weight_mean": float(np.mean(all_weights)),
+        "weight_var": float(np.var(all_weights)),
+    }])
+
+    print("weight_mean:", float(np.mean(all_weights)))
+    print("weight_var:", float(np.var(all_weights)))
+
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+    if os.path.exists(save_path):
+        row.to_csv(save_path, mode="a", header=False, index=False)
+    else:
+        row.to_csv(save_path, index=False)
+
+
+def save_per_client_coverage_summary(grouped, result_folder):
+    client_rows = grouped[grouped["client_id"] != "global"].copy()
+
+    if client_rows.empty:
+        print("[Warning] No per-client rows found.")
+        return None
+
+    summary = pd.DataFrame([{
+        "num_clients": len(client_rows),
+        "coverage_client_mean": float(client_rows["coverage_mean"].mean()),
+        "coverage_client_std": float(client_rows["coverage_mean"].std()),
+        "coverage_client_median": float(client_rows["coverage_mean"].median()),
+        "set_size_client_mean": float(client_rows["avg_set_size_mean"].mean()),
+        "set_size_client_std": float(client_rows["avg_set_size_mean"].std()),
+        "set_size_client_median": float(client_rows["avg_set_size_mean"].median()),
+    }])
+
+    out_path = os.path.join(result_folder, "per_client_coverage_summary.csv")
+    summary.to_csv(out_path, index=False)
+    print("=== Per-client Coverage Distribution ===")
+    print(summary.to_string(index=False))
+    print(f"Saved per-client coverage summary to {out_path}")
+
+    return summary
+
+
+def compute_conformal_quantile(calib_scores, alpha=0.1):
+    """
+    Compute the conformal calibration quantile.
+
+    Args:
+        calib_scores: array-like, shape (n,)
+            Nonconformity scores on the calibration set.
+            Larger score = less conforming.
+        alpha: float
+            Miscoverage level. alpha=0.1 means target coverage 0.9.
+        finite_sample: bool
+            If True, use the standard split conformal correction:
+                q_level = ceil((n + 1) * (1 - alpha)) / n
+            If False, use q_level = 1 - alpha.
+
+    Returns:
+        qhat: float
+            Conformal threshold.
+        q_level: float
+            Quantile level actually used.
+    """
+    scores = np.asarray(calib_scores, dtype=float).reshape(-1)
+    scores = scores[~np.isnan(scores)]
+
+    n = len(scores)
+    if n == 0:
+        raise ValueError("calib_scores is empty after removing NaNs.")
+
+    k = int(np.ceil((n + 1) * (1 - alpha)))
+    k = min(max(k, 1), n)
+    qhat = np.sort(scores)[k - 1]
+    q_level = k / n
+
+    return float(qhat)
